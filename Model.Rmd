@@ -13,7 +13,7 @@ library(loo)
 library(bayesplot)
 
 # Ladataan viikoittaiset ajoneuvotappiot (1.1.2024 - 30.5.2025)
-df <- read_csv("ground_weekly_sub.csv", show_col_types = FALSE)
+df <- read_csv("ground_weekly_sub_ukraine.csv", show_col_types = FALSE)
 ```
 
 ---
