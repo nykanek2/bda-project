@@ -1,0 +1,439 @@
+---
+title: "BDA Project"
+output: pdf_document
+---
+
+
+### 1. Kirjastot ja datan lataus
+
+```{r}
+library(readr)
+library(brms)
+library(loo)
+library(bayesplot)
+
+# Ladataan viikoittaiset ajoneuvotappiot (1.1.2024 - 30.5.2025)
+df <- read_csv("ground_weekly_sub.csv", show_col_types = FALSE)
+```
+
+---
+
+### 2. Priorien määrittely (porrastettuna pooled -> hier1 -> hier2)
+
+* `center = TRUE` kaavoissa keskittää `week_idx`-muuttujan automaattisesti, jolloin vakiotermi asetetaan luokkaan `class = "Intercept"`.
+* Log-linkin ($\mu = \exp(\alpha + \beta \cdot \text{week\_idx})$) takia kulmakertoimen ja sen keskihajonnan prioriksi asetettiin `normal(0, 0.05)` (±5 % viikkomuutos), mikä estää eksponentiaalisen ylivuodon 74 viikon yli.
+* `lkj(2)` regularisoi vaihtelevien vakiotermien ja kulmakertoimien välistä korrelaatiota.
+
+```{r}
+# Pooled-mallin priorit
+priors_pooled <- c(
+  prior(normal(0, 2), class = "Intercept"),
+  prior(normal(0, 0.05), class = "b", coef = "week_idx")
+)
+
+# Hierarkkinen malli 1: vaihteleva vakiotermi (1 | equipment_type)
+priors_hier1 <- c(
+  priors_pooled,
+  prior(normal(0, 1), class = "sd", coef = "Intercept", group = "equipment_type")
+)
+
+# Hierarkkinen malli 2: vaihteleva vakiotermi ja kulmakerroin (1 + week_idx | equipment_type)
+priors_hier2 <- c(
+  priors_hier1,
+  prior(normal(0, 0.05), class = "sd", coef = "week_idx", group = "equipment_type"),
+  prior(lkj(2), class = "cor", group = "equipment_type")
+)
+```
+
+---
+
+### 3. Poisson-mallit (Pooled, Hier1, Hier2)
+
+**Malli 1: Pooled Poisson** – Kaikki ajoneuvotyypit jakavat saman perustason ja trendin.
+
+```{r}
+formula_poisson_pooled <- bf(
+  weekly_count ~ 1 + week_idx,
+  family = poisson(link = "log"),
+  center = TRUE
+)
+
+get_prior(formula_poisson_pooled, data = df)
+
+fit_poisson_pooled <- brm(
+  formula = formula_poisson_pooled,
+  data = df,
+  prior = priors_pooled,
+  chains = 4, iter = 2000, warmup = 1000, seed = 1234
+)
+
+summary(fit_poisson_pooled)
+pp_check(fit_poisson_pooled, ndraws = 50)
+```
+
+**Malli 2: Hierarkkinen Poisson 1 (vaihtelevat vakiotermit)** – Kullekin ajoneuvotyypille oma perustaso, mutta yhteinen viikkotrendi. `init = 0` estää ketjujen alkuarvojen numeerisen räjähtämisen.
+
+```{r}
+formula_poisson_hier1 <- bf(
+  weekly_count ~ 1 + week_idx + (1 | equipment_type),
+  family = poisson(link = "log"),
+  center = TRUE
+)
+
+get_prior(formula_poisson_hier1, data = df)
+
+fit_poisson_hier1 <- brm(
+  formula = formula_poisson_hier1,
+  data = df,
+  prior = priors_hier1,
+  chains = 4, iter = 2000, warmup = 1000, seed = 1234,
+  init = 0
+)
+
+summary(fit_poisson_hier1)
+pp_check(fit_poisson_hier1, ndraws = 50)
+pp_check(fit_poisson_hier1, type = "intervals_grouped", group = "equipment_type")
+```
+
+**Malli 3: Hierarkkinen Poisson 2 (vaihtelevat vakiotermit ja kulmakertoimet)** – Kullekin ajoneuvotyypille oma perustaso ja oma viikkokohtainen trendi. `adapt_delta = 0.95` vähentää divergent transitions -varoituksia.
+
+```{r}
+formula_poisson_hier2 <- bf(
+  weekly_count ~ 1 + week_idx + (1 + week_idx | equipment_type),
+  family = poisson(link = "log"),
+  center = TRUE
+)
+
+get_prior(formula_poisson_hier2, data = df)
+
+fit_poisson_hier2 <- brm(
+  formula = formula_poisson_hier2,
+  data = df,
+  prior = priors_hier2,
+  chains = 4, iter = 2000, warmup = 1000, seed = 1234,
+  init = 0,
+  control = list(adapt_delta = 0.95)
+)
+
+summary(fit_poisson_hier2)
+pp_check(fit_poisson_hier2, ndraws = 50)
+pp_check(fit_poisson_hier2, type = "intervals_grouped", group = "equipment_type")
+```
+
+---
+
+### 4. Negatiivinen binomi (NB) -mallit (Pooled, Hier1, Hier2)
+
+Negatiivinen binomijakauma lisää ylihajontaparametrin (`shape`), jonka avulla malli pystyy kuvaamaan sekä nollaviikkoja että suuria hyökkäyspiikkejä, joihin Poisson-malli on liian kapea.
+
+**Malli 4: Pooled Negative-Binomial**
+
+```{r}
+formula_nb_pooled <- bf(
+  weekly_count ~ 1 + week_idx,
+  family = negbinomial(link = "log"),
+  center = TRUE
+)
+
+get_prior(formula_nb_pooled, data = df)
+
+fit_nb_pooled <- brm(
+  formula = formula_nb_pooled,
+  data = df,
+  prior = priors_pooled,
+  chains = 4, iter = 2000, warmup = 1000, seed = 1234
+)
+
+summary(fit_nb_pooled)
+pp_check(fit_nb_pooled, ndraws = 50)
+```
+
+**Malli 5: Hierarkkinen Negative-Binomial 1 (vaihtelevat vakiotermit)**
+
+```{r}
+formula_nb_hier1 <- bf(
+  weekly_count ~ 1 + week_idx + (1 | equipment_type),
+  family = negbinomial(link = "log"),
+  center = TRUE
+)
+
+get_prior(formula_nb_hier1, data = df)
+
+fit_nb_hier1 <- brm(
+  formula = formula_nb_hier1,
+  data = df,
+  prior = priors_hier1,
+  chains = 4, iter = 2000, warmup = 1000, seed = 1234,
+  init = 0
+)
+
+summary(fit_nb_hier1)
+pp_check(fit_nb_hier1, ndraws = 50)
+pp_check(fit_nb_hier1, type = "intervals_grouped", group = "equipment_type")
+```
+
+**Malli 6: Hierarkkinen Negative-Binomial 2 (vaihtelevat vakiotermit ja kulmakertoimet)**
+
+```{r}
+formula_nb_hier2 <- bf(
+  weekly_count ~ 1 + week_idx + (1 + week_idx | equipment_type),
+  family = negbinomial(link = "log"),
+  center = TRUE
+)
+
+get_prior(formula_nb_hier2, data = df)
+
+fit_nb_hier2 <- brm(
+  formula = formula_nb_hier2,
+  data = df,
+  prior = priors_hier2,
+  chains = 4, iter = 2000, warmup = 1000, seed = 1234,
+  init = 0,
+  control = list(adapt_delta = 0.95)
+)
+
+summary(fit_nb_hier2)
+pp_check(fit_nb_hier2, ndraws = 50)
+pp_check(fit_nb_hier2, type = "intervals_grouped", group = "equipment_type")
+```
+
+---
+
+### 5. Posterior Predictive Checks (ECDF overlay & LOO-PIT ECDF diff)
+
+Tarkistetaan kertymäfunktioiden (`discrete = TRUE` diskreetille lukumäärädatalle) ja kalibraation (`loo_pit_ecdf`) avulla, kuinka hyvin mallit toistavat havaitun datan jakauman ja ääriarvot.
+
+```{r}
+# ECDF overlay -vertailu kaikille 6 mallille
+pp_check(fit_poisson_pooled, type = "ecdf_overlay", ndraws = 100, discrete = TRUE)
+pp_check(fit_poisson_hier1,  type = "ecdf_overlay", ndraws = 100, discrete = TRUE)
+pp_check(fit_poisson_hier2,  type = "ecdf_overlay", ndraws = 100, discrete = TRUE)
+pp_check(fit_nb_pooled,      type = "ecdf_overlay", ndraws = 100, discrete = TRUE)
+pp_check(fit_nb_hier1,       type = "ecdf_overlay", ndraws = 100, discrete = TRUE)
+pp_check(fit_nb_hier2,       type = "ecdf_overlay", ndraws = 100, discrete = TRUE)
+
+# Ryhmäkohtaiset ECDF- ja intervallikuvaajat NB-hierarkiamallille
+pp_check(
+  fit_nb_hier2,
+  type = "ecdf_overlay_grouped",
+  group = "equipment_type",
+  ndraws = 100,
+  discrete = TRUE
+)
+pp_check(fit_nb_hier2, type = "intervals_grouped", group = "equipment_type")
+
+# LOO-PIT ECDF difference plot (kalibraation tarkistus nollaviivaa vasten)
+pp_check(fit_poisson_hier2, type = "loo_pit_ecdf", plot_diff = TRUE)
+pp_check(fit_nb_hier2,      type = "loo_pit_ecdf", plot_diff = TRUE)
+```
+
+---
+
+### 6. Mallien vertailu (PSIS-LOO)
+
+```{r}
+# Lasketaan LOO-CV kaikille 6 mallille
+loo_poisson_pooled <- loo(fit_poisson_pooled)
+loo_poisson_hier1  <- loo(fit_poisson_hier1)
+loo_poisson_hier2  <- loo(fit_poisson_hier2)
+
+loo_nb_pooled <- loo(fit_nb_pooled)
+loo_nb_hier1  <- loo(fit_nb_hier1)
+loo_nb_hier2  <- loo(fit_nb_hier2)
+
+# Jos parhaassa mallissa on yksittäisiä k > 0.7 havaintoja, aja tarvittaessa:
+# loo_nb_hier2 <- loo(fit_nb_hier2, reloo = TRUE)
+
+# Kaikkien 6 mallin paremmuusjärjestys
+loo_compare(
+  loo_poisson_pooled,
+  loo_poisson_hier1,
+  loo_poisson_hier2,
+  loo_nb_pooled,
+  loo_nb_hier1,
+  loo_nb_hier2
+)
+```
+
+---
+
+### 7. Jatkoanalyysit parhaalle mallille (Konvergenssi, Priorien herkkyys, Trendit)
+
+*(Vaihda alle tarvittaessa `fit_nb_hier1`, jos se osoittautuu LOO-vertailussa yhtä hyväksi kuin `fit_nb_hier2`.)*
+
+```{r}
+# 1. MCMC-ketjujen sekoittumisen tarkistus (Rank ECDF diff)
+#mcmc_rank_ecdf(
+#  fit_nb_hier2,
+#  variables = c("b_Intercept", "b_week_idx", "sd_equipment_type__Intercept"),
+#  plot_diff = TRUE
+#)
+
+# 2. Priorien ja datan herkkyysanalyysi (vaatii priorsense-paketin)
+library(priorsense)
+
+library(priorsense)
+powerscale_sensitivity(fit_poisson_hier2)
+powerscale_plot_dens(fit_poisson_hier2, variable = c("b_Intercept", "b_week_idx", "sd_equipment_type__Intercept")
+)
+
+powerscale_sensitivity(fit_nb_hier2)
+powerscale_plot_dens(fit_nb_hier2, variable = c("b_Intercept", "b_week_idx", "sd_equipment_type__Intercept")
+)
+
+# 3. Ajoneuvotyyppikohtaiset trendikäyrät (conditional effects)
+conditions <- make_conditions(df, "equipment_type", incl_vars = FALSE)
+me <- conditional_effects(
+  fit_nb_hier2,
+  effects = "week_idx",
+  conditions = conditions,
+  re_formula = NULL
+)
+plot(me, ncol = 3, points = TRUE)
+
+# 4. Ryhmäkohtaiset estimaatit (log-asteikolla)
+coef(fit_nb_hier2)$equipment_type
+```
+
+```{r}
+#ReLOOs
+loo2_poisson_hier2 <- loo(fit_poisson_hier2, reloo = TRUE)
+loo2_poisson_hier2
+
+```
+```{r}
+loo_compare(loo2_poisson_hier2, loo_poisson_hier2, loo_nb_hier2)
+```
+
+
+
+```{r}
+# R2 analyses
+
+loo_R2(fit_poisson_pooled)
+loo_R2(fit_poisson_hier1)
+loo_R2(fit_poisson_hier2)
+loo_R2(fit_nb_pooled)
+loo_R2(fit_nb_hier1)
+loo_R2(fit_nb_hier2)
+
+```
+```{r}
+
+library(ggplot2)
+library(dplyr)
+
+# Extract pointwise elpd_loo values and compute differences (hier2 - hier1)
+elpd_df <- df |>
+  mutate(
+    elpd_hier1 = loo_nb_hier1$pointwise[, "elpd_loo"],
+    elpd_hier2 = loo_nb_hier2$pointwise[, "elpd_loo"],
+    elpd_diff  = elpd_hier2 - elpd_hier1
+  )
+
+ggplot(elpd_df, aes(x = week_idx, y = elpd_diff)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  geom_point(aes(color = elpd_diff > 0), alpha = 0.7, size = 1.6) +
+  geom_smooth(method = "loess", se = FALSE, color = "black", linewidth = 0.7) +
+  facet_wrap(~ equipment_type, ncol = 2) +
+  scale_color_manual(
+    values = c("FALSE" = "#D55E00", "TRUE" = "#0072B2"),
+    labels = c("Favors hier1", "Favors hier2"),
+    name = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom") +
+  labs(
+    title = "Pointwise ELPD Difference: NB Hier2 vs. NB Hier1",
+    subtitle = "Positive values indicate better out-of-sample prediction by varying slopes (hier2)",
+    x = "Week Index",
+    y = expression(Delta * " elpd_loo (hier2 - hier1)")
+  )
+
+
+
+```
+
+```{r}
+library(loo)
+library(ggplot2)
+library(dplyr)
+
+comp <- loo_compare(loo_nb_hier1, loo_nb_hier2)
+
+comp_df <- as.data.frame(comp) |>
+  mutate(
+    label = recode(
+      model,
+      "fit_nb_hier2" = "NB Hier 2 (Varying Intercepts & Slopes)",
+      "fit_nb_hier1" = "NB Hier 1 (Varying Intercepts Only)"
+    )
+  )
+
+ggplot(comp_df, aes(x = reorder(label, elpd_diff), y = elpd_diff)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_linerange(
+    aes(ymin = elpd_diff - 2 * se_diff, ymax = elpd_diff + 2 * se_diff),
+    linewidth = 0.6, color = "steelblue"
+  ) +
+  geom_pointrange(
+    aes(ymin = elpd_diff - se_diff, ymax = elpd_diff + se_diff),
+    linewidth = 1.4, size = 0.6, color = "midnightblue"
+  ) +
+  coord_flip() +
+  labs(
+    x = NULL,
+    y = expression(Delta * "elpd"["loo"]),
+    title = "LOO Model Comparison: NB Hier 2 vs. NB Hier 1",
+    subtitle = "Thick bars: ±1 SE | Thin bars: ±2 SE (relative to top model at 0)"
+  ) +
+  theme_minimal(base_size = 11)
+```
+
+```{r}
+# 1. Formula: Non-linear population trend s(week_idx) + varying intercepts & slopes
+formula_nb_spline <- bf(
+  weekly_count ~ 1 + s(week_idx) + (1 + week_idx | equipment_type),
+  family = negbinomial(link = "log"),
+  center = TRUE
+)
+
+# Check parameter names (verify sweek_idx_1 and sds)
+get_prior(formula_nb_spline, data = df)
+
+# 2. Priors (updated for s(week_idx))
+priors_nb_spline <- c(
+  prior(normal(0, 2),    class = "Intercept"),
+  prior(normal(0, 1),    class = "b",  coef = "sweek_idx_1"),
+  prior(normal(0, 1),    class = "sd", coef = "Intercept", group = "equipment_type"),
+  prior(normal(0, 0.05), class = "sd", coef = "week_idx",  group = "equipment_type"),
+  prior(lkj(2),          class = "cor", group = "equipment_type")
+)
+
+# 3. Fit model (adapt_delta = 0.95 helps avoid divergent transitions with splines)
+fit_nb_spline <- brm(
+  formula = formula_nb_spline,
+  data = df,
+  prior = priors_nb_spline,
+  chains = 4, iter = 2000, warmup = 1000, seed = 1234,
+  init = 0,
+  control = list(adapt_delta = 0.95)
+)
+
+summary(fit_nb_spline)
+```
+```{r}
+loo_nb_spline <- loo(fit_nb_spline)
+loo_compare(loo_nb_spline, loo_nb_hier2)
+
+
+```
+
+
+
+
+
+
+
+
+

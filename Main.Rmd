@@ -1,0 +1,397 @@
+```{r}
+# To combine the data separated into daily csv files into one "raw_losses.csv"
+library(readr)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(lubridate)
+
+# 1. Path to the daily byType CSV directory
+data_dir <- "Russia-Ukraine/data/byType"
+
+# 2. Get list of all daily CSV files
+files <- list.files(data_dir, pattern = "\\.csv$", full.names = TRUE)
+
+# 3. Read and combine files within 2024 - mid-2026
+raw_losses <- files |>
+  map_dfr(function(f) {
+    # Extract date from filename (YYYY-MM-DD.csv)
+    file_date <- as.Date(sub("\\.csv$", "", basename(f)))
+    
+    # Filter only dates from 2024 onwards
+    if (!is.na(file_date) && file_date >= as.Date("2024-01-01")) {
+      read_csv(f, show_col_types = FALSE) |>
+        mutate(date = file_date)
+    } else {
+      NULL
+    }
+  })
+
+# 4. Check available column names and vehicle type spellings
+names(raw_losses)
+table(raw_losses$equipment_type)
+
+# Write to CSV
+write_csv(raw_losses, "raw_losses.csv")
+
+# Later, reload it with:
+# raw_losses <- read_csv("raw_losses.csv")
+```
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(lubridate)
+
+# 1. Select target ground vehicle categories
+target_types <- c(
+  "Tanks",
+  "Infantry Fighting Vehicles",
+  "Armoured Fighting Vehicles",
+  "Armoured Personnel Carriers",
+  "Mine-Resistant Ambush Protected",
+  "Infantry Mobility Vehicles"
+)
+
+raw_losses <- read_csv("raw_losses.csv")
+
+# 2. Clean and compute daily differences
+ground_daily <- raw_losses |>
+  # Standardize date column
+  mutate(date = as.Date(date)) |>
+  # Filter country and exclude aggregate rows
+  filter(
+    country == "Russia",              # or "Ukraine" depending on your target side
+    equipment_type %in% target_types
+  ) |>
+  # Keep relevant columns and ensure numeric cumulative count
+  select(date, country, equipment_type, cumulative_total = type_total) |>
+  mutate(cumulative_total = as.numeric(cumulative_total)) |>
+  # Sort chronologically by category
+  arrange(equipment_type, date) |>
+  group_by(equipment_type) |>
+  # 3. Calculate daily incremental losses from cumulative totals
+  mutate(
+    daily_count = cumulative_total - lag(cumulative_total)
+  ) |>
+  # Remove the very first day per category (since lag is NA)
+  filter(!is.na(daily_count)) |>
+  # Handle minor audit adjustments where cumulative counts occasionally decrease
+  mutate(daily_count = pmax(0, daily_count)) |>
+  ungroup() |>
+  # 4. Fill any gaps in the calendar so every date has an entry
+  complete(
+    date = seq(min(date), max(date), by = "day"),
+    equipment_type = target_types,
+    fill = list(daily_count = 0)
+  ) |>
+  # 5. Prepare centered predictors for modeling
+  mutate(
+    day_idx = as.numeric(date - min(date)),
+    day_c = day_idx - mean(day_idx),           # Centers time to eliminate treedepth issues
+    equipment_type = factor(equipment_type)
+  )
+
+# 6. Save as csv
+write_csv(ground_daily, "ground_daily.csv")
+
+# 7. Verify cleaned output
+glimpse(ground_daily)
+summary(ground_daily$daily_count)
+```
+
+
+```{r}
+library(dplyr)
+library(lubridate)
+
+ground_weekly <- ground_daily |>
+  # Truncate date to the starting Monday of each week
+  mutate(week_start = floor_date(date, unit = "week", week_start = 1)) |>
+  group_by(country, equipment_type, week_start) |>
+  summarise(
+    weekly_count = sum(daily_count), 
+    .groups = "drop"
+  ) |>
+  # Ensure all weeks exist for each category
+  tidyr::complete(
+    week_start = seq(min(week_start), max(week_start), by = "week"),
+    equipment_type,
+    country,
+    fill = list(weekly_count = 0)
+  ) |>
+  # Create centered week index for the trend
+  mutate(
+    week_idx = as.numeric((week_start - min(week_start)) / 7),
+    week_c = week_idx - mean(week_idx),
+    equipment_type = factor(equipment_type)
+  )
+
+write_csv(ground_weekly, "ground_weekly.csv")
+
+# Verify summary
+summary(ground_weekly$weekly_count)
+```
+
+
+```{r}
+library(ggplot2)
+
+ggplot(ground_weekly, aes(x = week_start, y = weekly_count, color = equipment_type)) +
+  geom_line(alpha = 0.8, linewidth = 0.7) +
+  geom_point(size = 1.2) +
+  facet_wrap(~ equipment_type, scales = "free_y", ncol = 2) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "none") +
+  labs(
+    title = "Weekly Verified Ground Vehicle Losses (Ukraine War)",
+    subtitle = "Aggregated weekly counts by equipment type",
+    x = "Date",
+    y = "Weekly Verified Losses"
+  )
+
+ggplot(ground_weekly, aes(x = weekly_count, fill = equipment_type)) +
+  geom_histogram(binwidth = 2, color = "white", alpha = 0.8) +
+  facet_wrap(~ equipment_type, scales = "free", ncol = 2) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "none") +
+  labs(
+    title = "Distribution of Weekly Counts",
+    subtitle = "Inspect skewness, zero counts, and tail dispersion",
+    x = "Weekly Losses (y)",
+    y = "Frequency (Weeks)"
+  )
+
+ggplot(ground_weekly, aes(x = reorder(equipment_type, weekly_count, median), 
+                          y = weekly_count, fill = equipment_type)) +
+  geom_boxplot(alpha = 0.6, outlier.size = 1) +
+  coord_flip() +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "none") +
+  labs(
+    title = "Loss Volume Hierarchy Across Vehicle Types",
+    subtitle = "Boxplots demonstrate group-level differences and outliers",
+    x = "Equipment Category",
+    y = "Weekly Loss Count"
+  )
+
+
+```
+
+```{r}
+library(ggplot2)
+
+ggplot(ground_weekly, aes(x = week_start, y = weekly_count, fill = equipment_type)) +
+  geom_col(width = 6, alpha = 0.9) +
+  scale_fill_brewer(palette = "Set2") +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "Total Weekly Verified Vehicle Losses",
+    subtitle = "Aggregated weekly counts broken down by equipment category",
+    x = "Date (Week Start)",
+    y = "Weekly Verified Losses",
+    fill = "Equipment Type"
+  )
+
+ggplot(ground_weekly, aes(x = week_start, y = weekly_count, color = equipment_type)) +
+  geom_point(alpha = 0.35, size = 1.2) +
+  geom_line(alpha = 0.4, linewidth = 0.5) +
+  geom_smooth(method = "loess", span = 0.25, se = FALSE, linewidth = 1) +
+  scale_color_brewer(palette = "Dark2") +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "Weekly Ground Vehicle Losses: Trend Comparison",
+    subtitle = "Smoothed local trends highlight shifts in loss intensity across roles",
+    x = "Date (Week Start)",
+    y = "Weekly Verified Losses",
+    color = "Equipment Type"
+  )
+
+ggplot(ground_weekly, aes(x = week_start, y = weekly_count, fill = equipment_type)) +
+  geom_area(position = "fill", alpha = 0.85) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  scale_fill_brewer(palette = "Set3") +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "Relative Proportion of Vehicle Losses by Type",
+    subtitle = "Normalized weekly share of total ground vehicle attrition",
+    x = "Date (Week Start)",
+    y = "Percentage Share",
+    fill = "Equipment Type"
+  )
+
+```
+
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# Sum counts across all selected vehicle types per week
+total_ground_weekly <- ground_weekly |>
+  group_by(country, week_start, week_idx, week_c) |>
+  summarise(
+    total_losses = sum(weekly_count),
+    .groups = "drop"
+  )
+
+# Quick sanity summary
+summary(total_ground_weekly$total_losses)
+
+ggplot(total_ground_weekly, aes(x = week_start, y = total_losses)) +
+  # Raw weekly count line and points
+  geom_line(color = "steelblue", alpha = 0.5, linewidth = 0.7) +
+  geom_point(color = "steelblue", size = 1.8, alpha = 0.8) +
+  # LOESS trend to highlight underlying operational intensity
+  geom_smooth(method = "loess", span = 0.25, color = "darkred", se = TRUE, fill = "gray80") +
+  scale_x_date(date_breaks = "3 months", date_labels = "%b %Y") +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0, 0.05))) +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  ) +
+  labs(
+    title = "Total Weekly Verified Ground Vehicle Losses",
+    subtitle = "Aggregated across all ground vehicle types with LOESS trend",
+    x = "Date (Week Start)",
+    y = "Total Weekly Losses",
+    caption = "Data source: Oryx verified losses via leedrake5/Russia-Ukraine"
+  )
+
+
+
+
+```
+
+```{r}
+library(dplyr)
+library(lubridate)
+
+# Filter to the active, high-quality reporting window
+ground_weekly_sub <- ground_weekly |>
+  filter(
+    week_start >= as.Date("2024-01-01"),
+    week_start <= as.Date("2025-05-30")
+  ) |>
+  # Recalculate and re-center the week predictor for this specific window
+  mutate(
+    week_idx = as.numeric((week_start - min(week_start)) / 7),
+    week_c   = week_idx - mean(week_idx),
+    equipment_type = factor(equipment_type)
+  )
+
+# Verify range and row count
+range(ground_weekly_sub$week_start)
+table(ground_weekly_sub$equipment_type)
+
+```
+```{r}
+library(ggplot2)
+
+ggplot(ground_weekly_sub, aes(x = week_start, y = weekly_count, fill = equipment_type)) +
+  geom_col(width = 6, alpha = 0.9) +
+  scale_fill_brewer(palette = "Set2") +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "Total Weekly Verified Vehicle Losses (1.1.2024-30.5.2025)",
+    subtitle = "Aggregated weekly counts broken down by equipment category",
+    x = "Date (Week Start)",
+    y = "Weekly Verified Losses",
+    fill = "Equipment Type"
+  )
+
+ggplot(ground_weekly_sub, aes(x = week_start, y = weekly_count, color = equipment_type)) +
+  geom_point(alpha = 0.35, size = 1.2) +
+  geom_line(alpha = 0.4, linewidth = 0.5) +
+  geom_smooth(method = "loess", span = 0.25, se = FALSE, linewidth = 1) +
+  scale_color_brewer(palette = "Dark2") +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "Weekly Ground Vehicle Losses (1.1.2024-30.5.2025): Trend Comparison",
+    subtitle = "Smoothed local trends highlight shifts in loss intensity across roles",
+    x = "Date (Week Start)",
+    y = "Weekly Verified Losses",
+    color = "Equipment Type"
+  )
+
+ggplot(ground_weekly_sub, aes(x = week_start, y = weekly_count, fill = equipment_type)) +
+  geom_area(position = "fill", alpha = 0.85) +
+  scale_y_continuous(labels = scales::percent_format()) +
+  scale_fill_brewer(palette = "Set3") +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "Relative Proportion of Vehicle Losses (1.1.2024-30.5.2025) by Type",
+    subtitle = "Normalized weekly share of total ground vehicle attrition",
+    x = "Date (Week Start)",
+    y = "Percentage Share",
+    fill = "Equipment Type"
+  )
+
+```
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# Sum counts across all selected vehicle types per week
+total_ground_weekly_sub <- ground_weekly_sub |>
+  group_by(country, week_start, week_idx, week_c) |>
+  summarise(
+    total_losses = sum(weekly_count),
+    .groups = "drop"
+  )
+
+# Quick sanity summary
+summary(total_ground_weekly_sub$total_losses)
+
+ggplot(total_ground_weekly_sub, aes(x = week_start, y = total_losses)) +
+  # Raw weekly count line and points
+  geom_line(color = "steelblue", alpha = 0.5, linewidth = 0.7) +
+  geom_point(color = "steelblue", size = 1.8, alpha = 0.8) +
+  # LOESS trend to highlight underlying operational intensity
+  geom_smooth(method = "loess", span = 0.25, color = "darkred", se = TRUE, fill = "gray80") +
+  scale_x_date(date_breaks = "3 months", date_labels = "%b %Y") +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0, 0.05))) +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  ) +
+  labs(
+    title = "Total Weekly Verified Ground Vehicle Losses (1.1.2024-30.5.2025)",
+    subtitle = "Aggregated across all ground vehicle types with LOESS trend",
+    x = "Date (Week Start)",
+    y = "Total Weekly Losses",
+    caption = "Data source: Oryx verified losses via leedrake5/Russia-Ukraine"
+  )
+```
+
+```{r}
+write_csv(ground_weekly_sub, "ground_weekly_sub.csv")
+```
+
