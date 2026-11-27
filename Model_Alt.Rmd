@@ -1,6 +1,8 @@
 ---
 title: "BDA Project"
-output: pdf_document
+output:
+  html_document:
+    df_print: paged
 ---
 
 ### 1. Kirjastot ja datan lataus
@@ -14,15 +16,13 @@ library(bayesplot)
 df <- read_csv("ground_weekly_sub_ukraine.csv", show_col_types = FALSE)
 ```
 
----
-
 ### 2. Priorien määrittely (porrastettuna pooled -> hier1 -> hier2)
 
 ```{r}
 # Pooled-mallin priorit
 priors_pooled <- c(
-  prior(normal(0, 2), class = "Intercept"),
-  prior(normal(0, 0.05), class = "b", coef = "week_idx")
+  prior(normal(0, 1.5), class = "Intercept"),
+  prior(normal(0, 0.01), class = "b", coef = "week_idx")
 )
 
 # Hierarkkinen malli 1: vaihteleva vakiotermi (1 | equipment_type)
@@ -34,7 +34,7 @@ priors_hier1 <- c(
 # Hierarkkinen malli 2: vaihteleva vakiotermi ja kulmakerroin (1 + week_idx || equipment_type)
 priors_hier2 <- c(
   priors_hier1,
-  prior(normal(0, 0.05), class = "sd", coef = "week_idx", group = "equipment_type")
+  prior(normal(0, 0.01), class = "sd", coef = "week_idx", group = "equipment_type")
 )
 ```
 
@@ -45,8 +45,7 @@ priors_hier2 <- c(
 ```{r}
 formula_nb_pooled <- bf(
   weekly_count ~ 1 + week_idx,
-  family = negbinomial(link = "log"),
-  center = TRUE
+  family = negbinomial(link = "log")
 )
 
 get_prior(formula_nb_pooled, data = df)
@@ -64,8 +63,7 @@ fit_nb_pooled <- brm(
 ```{r}
 formula_nb_hier1 <- bf(
   weekly_count ~ 1 + week_idx + (1 | equipment_type),
-  family = negbinomial(link = "log"),
-  center = TRUE
+  family = negbinomial(link = "log")
 )
 
 get_prior(formula_nb_hier1, data = df)
@@ -75,10 +73,8 @@ fit_nb_hier1 <- brm(
   data = df,
   prior = priors_hier1,
   chains = 4, iter = 2000, warmup = 1000, seed = 1234,
-  init = 0
+  control = list(adapt_delta = 0.9)
 )
-
-
 ```
 
 **Hierarkkinen Negative-Binomial 2 (vaihtelevat vakiotermit ja kulmakertoimet)**
@@ -86,8 +82,7 @@ fit_nb_hier1 <- brm(
 ```{r}
 formula_nb_hier2 <- bf(
   weekly_count ~ 1 + week_idx + (1 + week_idx || equipment_type),
-  family = negbinomial(link = "log"),
-  center = TRUE
+  family = negbinomial(link =)
 )
 
 get_prior(formula_nb_hier2, data = df)
@@ -97,56 +92,34 @@ fit_nb_hier2 <- brm(
   data = df,
   prior = priors_hier2,
   chains = 4, iter = 2000, warmup = 1000, seed = 1234,
-  init = 0,
-  control = list(adapt_delta = 0.95)
 )
 ```
-
----
-
-### Rank ECDF Plots
-
-```{r, fig.width = 8, fig.height = 4} 
-mcmc_rank_ecdf(
-  as_draws_array(fit_nb_pooled),
-  pars = c("b_Intercept", "b_week_idx", "shape"),
-  plot_diff = TRUE,
-  facet_args = list(ncol = 2)
-)
-
-mcmc_rank_ecdf(
-  as_draws_array(fit_nb_hier1),
-  pars = c("b_Intercept", "b_week_idx", "sd_equipment_type__Intercept", "shape"),
-  plot_diff = TRUE,
-  facet_args = list(ncol = 2)
-)
-
-mcmc_rank_ecdf(
-  as_draws_array(fit_nb_hier2),
-  pars = c("b_Intercept", "b_week_idx",
-           "sd_equipment_type__Intercept", "sd_equipment_type__week_idx", "shape"),
-  plot_diff = TRUE,
-  facet_args = list(ncol = 2)
-)
-```
-
 
 ### PPC & Summaries
 
 ```{r}
 "Neg-bin Pooled results"
 summary(fit_nb_pooled)
-pp_check(fit_nb_pooled, ndraws = 50)
+pp_check(fit_nb_pooled, type = "rootogram", style = "hanging", ndraws = 50)  +
+  ggplot2::labs(x = "Loss Count", y = "√Frequency")
 
 "Neg-bin Hier 1"
 summary(fit_nb_hier1)
-pp_check(fit_nb_hier1, ndraws = 50)
-pp_check(fit_nb_hier1, type = "intervals_grouped", group = "equipment_type")
+pp_check(fit_nb_hier1, type = "rootogram", style = "hanging", ndraws = 50) +
+  ggplot2::labs(x = "Loss Count", y = "√Frequency")
+pp_check(fit_nb_hier1, type = "intervals_grouped", group = "equipment_type")+
+    ggplot2::facet_wrap(~ group, scales = "free_y",
+                      labeller = ggplot2::label_wrap_gen(width = 20)) +
+  ggplot2::labs(x = "Week Index", y = "Weekly losses")
 
 "Neg-bin Hier 2"
 summary(fit_nb_hier2)
-pp_check(fit_nb_hier2, ndraws = 50)
-pp_check(fit_nb_hier2, type = "intervals_grouped", group = "equipment_type")
+pp_check(fit_nb_hier2, type = "rootogram", style = "hanging", ndraws = 50) +
+  ggplot2::labs(x = "Loss Count", y = "√Frequency")
+pp_check(fit_nb_hier2, type = "intervals_grouped", group = "equipment_type")+
+    ggplot2::facet_wrap(~ group, scales = "free_y",
+                      labeller = ggplot2::label_wrap_gen(width = 20)) +
+  ggplot2::labs(x = "Week Index", y = "Weekly losses")
 ```
 
 
@@ -160,13 +133,19 @@ pp_check(fit_nb_hier2,       type = "ecdf_overlay", ndraws = 100, discrete = TRU
 
 # Ryhmäkohtaiset ECDF- ja intervallikuvaajat NB-hierarkiamallille
 pp_check(
+  fit_nb_hier1,
+  type = "ecdf_overlay_grouped",
+  group = "equipment_type",
+  ndraws = 100,
+  discrete = TRUE
+)
+pp_check(
   fit_nb_hier2,
   type = "ecdf_overlay_grouped",
   group = "equipment_type",
   ndraws = 100,
   discrete = TRUE
 )
-pp_check(fit_nb_hier2, type = "intervals_grouped", group = "equipment_type")
 
 # LOO-PIT ECDF difference plot (kalibraation tarkistus nollaviivaa vasten)
 pp_check(fit_nb_pooled,      type = "loo_pit_ecdf", plot_diff = TRUE)
@@ -330,7 +309,7 @@ ggplot(df_diff, aes(comparison, diff)) +
   geom_hline(yintercept = 0, linetype = "dashed") +
   geom_pointrange(aes(ymin = diff - 2 * se, ymax = diff + 2 * se)) +
   coord_flip() +
-  labs(x = NULL, y = "ELPD improvement (±2 SE)") +
+  labs(x = NULL, y = "ELPD Difference (±2 SE)") +
   theme_minimal()
 ```
 Zero difference would imply that the models are equal, and the "left over SE" bars are model-to-model diferences, rather then shared effect. So the models are confidently different but quite modestly.
