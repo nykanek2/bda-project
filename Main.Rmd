@@ -1,10 +1,16 @@
 ```{r}
-# To combine the data separated into daily csv files into one "raw_losses.csv"
 library(readr)
 library(dplyr)
 library(tidyr)
 library(purrr)
 library(lubridate)
+library(ggplot2)
+```
+
+
+```{r}
+# To combine the data separated into daily csv files into one "raw_losses.csv"
+
 
 # 1. Path to the daily byType CSV directory
 data_dir <- "Russia-Ukraine/data/byType"
@@ -131,6 +137,10 @@ summary(ground_weekly$weekly_count)
 These helper functions generate the full-window EDA plots separately for **Russia** and **Ukraine** (category time series, count distributions, volume hierarchy boxplots, composition charts, and combined weekly totals) so you can inspect overdispersion and the late-2025/2026 reporting taper for each side independently.
 
 ```{r}
+library(readr)
+
+ground_weekly <- read_csv("ground_weekly.csv", show_col_types = FALSE)
+
 plot_full_eda <- function(df, side_name) {
   d <- df |> filter(country == side_name)
   
@@ -258,10 +268,13 @@ plot_full_eda(ground_weekly, "Ukraine")
 To remove the artificial verification-lag taper in late 2025/2026, this block truncates the dataset to `2024-01-01` through `2025-05-30`, recalculates `week_idx`, and splits it into `ground_weekly_sub_russia` and `ground_weekly_sub_ukraine`.
 
 ```{r}
+
+ground_weekly <- read_csv("ground_weekly.csv", show_col_types = FALSE)
+
 ground_weekly_sub <- ground_weekly |>
   filter(
     week_start >= as.Date("2024-01-01"),
-    week_start <= as.Date("2025-05-30")
+    week_start <= as.Date("2026-02-28")
   ) |>
   mutate(
     week_idx = as.numeric((week_start - min(week_start)) / 7),
@@ -277,14 +290,31 @@ range(ground_weekly_sub$week_start)
 table(ground_weekly_sub$country, ground_weekly_sub$equipment_type)
 ```
 
+## 7. Export Separate Modeling CSV Files
+
+Save the two final datasets with the exact same columns (`week_start`, `equipment_type`, `country`, `weekly_count`, `week_idx`) as the original `ground_weekly_sub.csv`.
+
+```{r}
+write_csv(ground_weekly_sub_russia,  "ground_weekly_sub_russia.csv")
+write_csv(ground_weekly_sub_ukraine, "ground_weekly_sub_ukraine.csv")
+```
+
 ---
 
 ## 6. Exploratory Data Analysis — Truncated Modeling Window (Separate by Country)
 
-These plots verify the composition, smoothed category trends, and overall weekly totals for the final modeling window (`1.1.2024–30.5.2025`) separately for Russia and Ukraine.
+These plots verify the composition, smoothed category trends, and overall weekly totals for the final modeling window (`1.1.2024–23.2.2026`) separately for Russia and Ukraine.
 
 ```{r}
+
+ground_weekly_sub_ukraine <- read_csv("ground_weekly_sub_ukraine.csv", show_col_types = FALSE)
+ground_weekly_sub_russia <- read_csv("ground_weekly_sub_russia.csv", show_col_types = FALSE)
+
+
 plot_sub_eda <- function(df, side_name) {
+  
+
+  
   # 1. Stacked bar chart
   p1 <- ggplot(df, aes(x = week_start, y = weekly_count, fill = equipment_type)) +
     geom_col(width = 6, alpha = 0.9) +
@@ -292,7 +322,7 @@ plot_sub_eda <- function(df, side_name) {
     theme_minimal(base_size = 11) +
     theme(legend.position = "bottom", panel.grid.minor = element_blank()) +
     labs(
-      title = paste("Total Weekly Verified Vehicle Losses (1.1.2024–30.5.2025) —", side_name),
+      title = paste("Total Weekly Verified Vehicle Losses (1.1.2024–23.2.2026) —", side_name),
       subtitle = "Aggregated weekly counts broken down by equipment category",
       x = "Date (Week Start)",
       y = "Weekly Verified Losses",
@@ -308,7 +338,7 @@ plot_sub_eda <- function(df, side_name) {
     theme_minimal(base_size = 11) +
     theme(legend.position = "bottom", panel.grid.minor = element_blank()) +
     labs(
-      title = paste("Weekly Ground Vehicle Losses (1.1.2024–30.5.2025): Trend Comparison —", side_name),
+      title = paste("Weekly Ground Vehicle Losses (1.1.2024–23.2.2026): Trend Comparison —", side_name),
       subtitle = "Smoothed local trends highlight shifts in loss intensity across roles",
       x = "Date (Week Start)",
       y = "Weekly Verified Losses",
@@ -323,7 +353,7 @@ plot_sub_eda <- function(df, side_name) {
     theme_minimal(base_size = 11) +
     theme(legend.position = "bottom", panel.grid.minor = element_blank()) +
     labs(
-      title = paste("Relative Proportion of Vehicle Losses (1.1.2024–30.5.2025) —", side_name),
+      title = paste("Relative Proportion of Vehicle Losses (1.1.2024–23.2.2026) —", side_name),
       subtitle = "Normalized weekly share of total ground vehicle attrition",
       x = "Date (Week Start)",
       y = "Percentage Share",
@@ -344,14 +374,28 @@ plot_sub_eda <- function(df, side_name) {
     theme_minimal(base_size = 11) +
     theme(panel.grid.minor = element_blank(), plot.title = element_text(face = "bold")) +
     labs(
-      title = paste("Total Weekly Verified Ground Vehicle Losses (1.1.2024–30.5.2025) —", side_name),
+      title = paste("Total Weekly Verified Ground Vehicle Losses (1.1.2024–23.2.2026) —", side_name),
       subtitle = "Aggregated across all ground vehicle types with LOESS trend",
       x = "Date (Week Start)",
       y = "Total Weekly Losses",
       caption = "Data source: Oryx verified losses via leedrake5/Russia-Ukraine"
     )
+      
+      # 5. Weekly time series by equipment type
+  p5 <- ggplot(df, aes(x = week_start, y = weekly_count, color = equipment_type)) +
+    geom_line(alpha = 0.8, linewidth = 0.7) +
+    geom_point(size = 1.2) +
+    facet_wrap(~ equipment_type, scales = "free_y", ncol = 2) +
+    theme_minimal(base_size = 11) +
+    theme(legend.position = "none") +
+    labs(
+      title = paste("Weekly Verified Ground Vehicle Losses —", side_name),
+      subtitle = "Aggregated weekly counts by equipment type (1.1.2024–23.2.2026)",
+      x = "Date",
+      y = "Weekly Verified Losses"
+    )
   
-  print(p1); print(p2); print(p3); print(p4)
+  print(p1); print(p2); print(p3); print(p4); print(p5)
 }
 
 # Truncated-window EDA for Russia
@@ -363,11 +407,3 @@ plot_sub_eda(ground_weekly_sub_ukraine, "Ukraine")
 
 ---
 
-## 7. Export Separate Modeling CSV Files
-
-Save the two final datasets with the exact same columns (`week_start`, `equipment_type`, `country`, `weekly_count`, `week_idx`) as the original `ground_weekly_sub.csv`.
-
-```{r}
-write_csv(ground_weekly_sub_russia,  "ground_weekly_sub_russia.csv")
-write_csv(ground_weekly_sub_ukraine, "ground_weekly_sub_ukraine.csv")
-```
